@@ -44,6 +44,11 @@ jobs:
             packages: icinga2
     steps:
       - uses: actions/checkout@v5
+      - if: matrix.system == 'naemon' # Ubuntu does not package it, so it comes from the project's own repository
+        run: |
+          repo=https://download.opensuse.org/repositories/home:/naemon/xUbuntu_24.04
+          curl -fsSL "$repo/Release.key" | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/naemon.gpg > /dev/null
+          echo "deb $repo/ ./" | sudo tee /etc/apt/sources.list.d/naemon.list
       - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ${{ matrix.packages }}
       - run: dpkg -l ${{ matrix.packages }} | tail -1
       - run: sudo python3 tests/e2e.py ${{ matrix.system }}
