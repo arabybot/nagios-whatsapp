@@ -1,0 +1,50 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  script:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.9', '3.12', '3.14']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python3 tests/test_script.py
+
+  oldest-python:
+    runs-on: ubuntu-latest
+    container: python:3.6-slim
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tests/test_script.py
+
+  monitoring:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: nagios4
+            packages: nagios4-core
+          - system: naemon
+            packages: naemon-core
+          - system: icinga2
+            packages: icinga2
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ${{ matrix.packages }}
+      - run: dpkg -l ${{ matrix.packages }} | tail -1
+      - run: sudo python3 tests/e2e.py ${{ matrix.system }}
+      - if: failure()
+        run: sudo journalctl -u ${{ matrix.system }} --no-pager | tail -40; sudo sh -c 'tail -n 40 /var/log/nagios4/nagios.log /var/log/naemon/naemon.log /var/log/icinga2/icinga2.log' || true

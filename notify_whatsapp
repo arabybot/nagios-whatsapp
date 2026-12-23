@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 ArabyBot (https://arabybot.com). MIT licence.
+"""Sends notifications of Nagios, Naemon and Icinga to WhatsApp through ArabyBot and the official WhatsApp Business API.
+
+Guide: https://arabybot.com/integrations/nagios?lang=en
+"""
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import re
+import stat
+import sys
+import time
+import urllib.error
+import urllib.request
+
+VERSION = "1.0.0"
+API = "https://app.arabybot.com/api/v1"
+WAITS = (2, 5)  # seconds before the second and the third try
+DEADLINE = 18  # Nagios stops a notification command after 30 seconds, so no new try begins after this many
+
+EVENTS = {
+    "ACKNOWLEDGEMENT": "Acknowledged",
+    "FLAPPINGSTART": "Flapping",
+    "FLAPPINGSTOP": "No longer flapping",
+    "FLAPPINGEND": "No longer flapping",
+    "FLAPPINGDISABLED": "Flap detection off",
+    "DOWNTIMESTART": "Downtime began",
+    "DOWNTIMEEND": "Downtime ended",
+    "DOWNTIMECANCELLED": "Downtime cancelled",
+    "DOWNTIMEREMOVED": "Downtime removed",
+    "CUSTOM": "Message about",
+}
+
+
+class Refused(Exception):
+    """Another try would end the same way."""
+
+
+class NotNow(Exception):
+    """Another try may work."""
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args):
+        return None  # the send key goes to ArabyBot and nowhere else
+
+
+opener = urllib.request.build_opener(NoRedirects)
+
+
+def value(text):
+    text = (text or "").strip()
+
+    return "" if re.match(r"^\$[A-Z_0-9]+\$?$", text) else text  # a macro the core did not fill
+
+
+def one_line(text):
+    """WhatsApp refuses line breaks, tabs and long runs of spaces inside a template's variable."""
+    text = re.sub(r"\s*(\\n|[\r\n])+\s*", "; ", text.strip())
+
+    return re.sub(r"\s+", " ", text)
+
+
+def cut(text, longest):
+    return text if len(text) <= longest else text[: longest - 1].rstrip() + "\u2026"
+
+
+def read_key(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            key = file.read().strip()
+            mode = os.fstat(file.fileno()).st_mode
+    except (OSError, UnicodeDecodeError) as error:
+        raise Refused("the key file %s cannot be read: %s" % (path, getattr(error, "strerror", None) or error))
+    if mode & stat.S_IROTH:
+        raise Refused("every user of this server can read the key file %s. Run: chmod 640 %s" % (path, path))
+    if not re.match(r"^abk_\S+$", key):
+        raise Refused("the key file %s must hold one send key and nothing else. It starts with abk_" % path)
+
+    return key
+
+
+def phones(texts):
+    found = []
+    for text in ",".join(texts).split(","):
+        text = value(text)
+        digits = re.sub(r"\D", "", text)
+        digits = digits[2:] if digits.startswith("00") else digits
+        if text and len(digits) < 8:
+            raise Refused("%s is not a phone number with its country code, such as 201001234567" % text)
+        if digits and digits not in found:
+            found.append(digits)
+    if not found:
+        raise Refused("no phone. Write it in the contact's pager, with the country code")
+
+    return found
+
+
+def title(options):
+    kind = value(options.type).split(" ")[0].upper()
+    host, service = value(options.host), value(options.service)
+    name = host + (": " + service if service else "")
+
+    return one_line(" ".join(part for part in (EVENTS.get(kind, value(options.state)), name) if part)) or "Notification"
+
+
+def details(options):
+    comment, author = value(options.comment), value(options.author)
+    parts = [("%s: %s" % (author, comment) if author else comment) if comment else "", value(options.output), value(options.time)]
+
+    return one_line("; ".join(part for part in parts if part)) or "-"
+
+
+def message(options, phone):
+    head, body = title(options), details(options)
+    # The same notification always has the same reference, and ArabyBot sends a reference once however often it is asked.
+    told = "\n".join((phone, value(options.type), head, body, value(options.id)))
+    data = {"to": phone, "reference": "nagios-" + hashlib.sha256(told.encode("utf-8", "replace")).hexdigest()[:32]}
+    if options.sender:
+        data["from"] = re.sub(r"\D", "", options.sender)
+    if options.template:
+        data["template"] = options.template
+        data["language"] = options.language
+        data["variables"] = [cut(head, 120), cut(body, 600)]
+    else:
+        data["text"] = cut(head + "\n\n" + body, 4000)
+
+    return data
+
+
+def post(options, key, data):
+    url = options.api.rstrip("/") + "/messages/" + ("template" if "template" in data else "text")
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "arabybot-nagios/" + VERSION}
+    try:
+        with opener.open(urllib.request.Request(url, json.dumps(data).encode(), headers), timeout=8) as answer:
+            # 202: WhatsApp did not confirm in time. The message may have arrived, so it must not go again.
+            return "sent" if answer.status == 200 else "handed over, not confirmed yet"
+    except urllib.error.HTTPError as error:
+        try:
+            answer = json.loads(error.read().decode())
+            reason = "%s: %s" % (answer["error_code"], answer["message_en"])
+        except (ValueError, KeyError, TypeError, OSError):
+            reason = "HTTP %d" % error.code
+        raise (NotNow if error.code == 429 or error.code >= 500 else Refused)(reason)
+    except (OSError, http.client.HTTPException) as error:
+        raise NotNow("no answer from ArabyBot (%s)" % getattr(error, "reason", error))
+
+
+def send(options, key, data, started):
+    for wait in WAITS + (None,):
+        try:
+            return post(options, key, data)
+        except NotNow:
+            if wait is None or time.time() - started + wait > DEADLINE:
+                raise
+            time.sleep(wait)
+
+
+def log(options, lines):
+    if not options.log:
+        return
+    try:
+        with open(options.log, "a", encoding="utf-8") as file:
+            for line in lines:
+                file.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), line))
+    except OSError as error:
+        print("The log %s cannot be written: %s" % (options.log, error.strerror))
+
+
+def joined(arguments):
+    """Ties each value to its name, so that a check whose output begins with a dash is not read as an option."""
+    result, rest = [], list(arguments)
+    while rest:
+        name = rest.pop(0)
+        has_value = re.match(r"^--[a-z-]+$", name) and name not in ("--help", "--version") and rest
+        result.append("%s=%s" % (name, rest.pop(0)) if has_value else name)
+
+    return result
+
+
+def read_options(arguments):
+    parser = argparse.ArgumentParser(description="Sends a notification of Nagios, Naemon or Icinga to WhatsApp through ArabyBot.")
+    add = parser.add_argument
+    add("--key-file", required=True, metavar="FILE", help="the file that holds your ArabyBot send key")
+    add("--to", action="append", default=[], metavar="PHONE", help="with the country code; several with commas between them")
+    add("--template", default="", metavar="NAME", help="a template Meta approved, with two variables. Without it a plain text goes out")
+    add("--language", default="en", metavar="CODE", help="the template's language (default: en)")
+    add("--from", dest="sender", default="", metavar="PHONE", help="the number to send from, when your account has several")
+    add("--type", default="", help="$NOTIFICATIONTYPE$")
+    add("--host", default="", help="$HOSTNAME$")
+    add("--service", default="", help="$SERVICEDESC$; leave it out for a host")
+    add("--state", default="", help="$SERVICESTATE$ or $HOSTSTATE$")
+    add("--output", default="", help="$SERVICEOUTPUT$ or $HOSTOUTPUT$")
+    add("--time", default="", help="$SHORTDATETIME$")
+    add("--author", default="", help="$NOTIFICATIONAUTHOR$")
+    add("--comment", default="", help="$NOTIFICATIONCOMMENT$")
+    add("--id", default="", help="anything that is new for each notification, such as $TIMET$")
+    add("--log", default="", metavar="FILE", help="writes one line for each message, without the key and the text")
+    add("--api", default=API, help=argparse.SUPPRESS)
+    add("--version", action="version", version="notify_whatsapp " + VERSION)
+
+    return parser.parse_args(joined(arguments))
+
+
+def main(arguments):
+    started = time.time()
+    options = read_options(arguments)
+    code, lines = 0, []
+    try:
+        key = read_key(options.key_file)
+        to = phones(options.to)
+    except Refused as error:
+        code, lines, to = 2, ["ArabyBot: %s" % error], []
+    for phone in to:
+        shown = "%s to %s...%s" % (one_line(title(options)), phone[:4], phone[-3:])
+        try:
+            lines.append("%s: %s" % (shown, send(options, key, message(options, phone), started)))
+        except (Refused, NotNow) as error:
+            lines.append("%s failed. ArabyBot: %s" % (shown, error))
+            code = 2
+    print("\n".join(lines))
+    log(options, lines)
+
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
