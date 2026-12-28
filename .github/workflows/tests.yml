@@ -20,6 +20,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python3 tests/test_script.py
+      - run: python3 tests/test_check.py
 
   oldest-python:
     runs-on: ubuntu-latest
@@ -27,6 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 tests/test_script.py
+      - run: python3 tests/test_check.py
 
   monitoring:
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}

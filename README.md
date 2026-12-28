@@ -1,6 +1,15 @@
-# WhatsApp notifications for Nagios, Naemon and Icinga
+# WhatsApp for Nagios, Naemon and Icinga: notifications, and a check of the number itself
 
 [![Tests](https://github.com/arabybot/nagios-whatsapp/actions/workflows/tests.yml/badge.svg)](https://github.com/arabybot/nagios-whatsapp/actions/workflows/tests.yml)
+
+Two plugins, one Python file each:
+
+| | What it does | What it needs |
+|---|---|---|
+| [`notify_whatsapp`](#set-it-up) | Sends the problems and recoveries of your monitoring to WhatsApp | An [ArabyBot](https://arabybot.com/integrations/nagios?lang=en) account |
+| [`check_whatsapp`](#check_whatsapp-is-the-number-itself-healthy) | Watches a WhatsApp Business number: can it send, its quality, its limit and its templates | Only a token of your own Meta app, whoever your provider is |
+
+## Notifications
 
 `notify_whatsapp` sends the problems and recoveries of your monitoring to WhatsApp from your own business number. It goes through [ArabyBot](https://arabybot.com/integrations/nagios?lang=en) and Meta's official WhatsApp Business API, so there is no phone to keep connected.
 
@@ -60,6 +69,49 @@ Write phones with the country code, such as `201001234567`. Several phones go in
 | `--log` | A file that gets one line for each message, without the key and without the alert's text. |
 | `--type`, `--host`, `--service`, `--state`, `--output`, `--time`, `--author`, `--comment`, `--id` | What happened. The configuration files fill them in. |
 
+## check_whatsapp: is the number itself healthy?
+
+A business usually learns from its customers that WhatsApp stopped. Meta had said so hours earlier: the payment method failed, the quality turned red, or the template that carries every order was paused. `check_whatsapp` asks Meta's own API and tells your monitoring.
+
+```
+$ check_whatsapp --phone-id 106540352242922 --token-file /etc/whatsapp.token --account-id 102290129340398
+WHATSAPP OK - +20 100 123 4567 (Nile Store): connected, quality green, up to 2,000 customers a day, 14 approved templates | quality=3;;;1;3 daily_limit=2000 templates_approved=14 templates_stopped=0 templates_rejected=1 time=0.412s
+```
+
+It only reads. It sends no message, costs nothing, and does not need ArabyBot.
+
+| State | When |
+|---|---|
+| CRITICAL | Meta says the number, the WhatsApp account, the business portfolio or the app cannot send, with Meta's own reason and advice; the number is disconnected or restricted; the quality is red; a template you named is paused, disabled, rejected or gone |
+| WARNING | Something sends with a limit; the number is flagged or pending; the quality is yellow; a template you named waits for review, changed its category or has a red quality; without `--template`, any paused or disabled template |
+| UNKNOWN | Meta did not answer, refused the token, or an option is wrong |
+
+**The token.** In Meta's *Business settings* > *System users*, make a system user, give it your app and your WhatsApp account, and generate a token with the permission `whatsapp_business_management` and no other. Then, on the monitoring server:
+
+```
+install -m 755 check_whatsapp /usr/local/bin/
+install -m 640 -g nagios /dev/null /etc/whatsapp.token
+```
+
+and write the token into the file with an editor. The two IDs are in your app under *WhatsApp* > *API setup*.
+
+| System | File |
+|---|---|
+| Nagios Core, Naemon | [`nagios/check_whatsapp.cfg`](nagios/check_whatsapp.cfg) |
+| Icinga 2 | [`icinga2/check_whatsapp.conf`](icinga2/check_whatsapp.conf) |
+
+| Option | What it is |
+|---|---|
+| `--phone-id` | The phone number ID, not the phone itself. |
+| `--token-file` | The file that holds the token. The check refuses a file every user can read. |
+| `--account-id` | The WhatsApp Business account ID. With it the templates are watched too. |
+| `--template` | A template you cannot do without: `order_ready`, `order_ready/ar`, or `order_ready/ar=UTILITY` to hear when Meta moves it to another category, which changes its price. Several times for several templates. |
+| `--ignore-yellow` | A yellow quality is not a warning. |
+| `--minimum-limit` | Warn when the number may write to fewer new customers a day than this. |
+| `--timeout`, `--api-version` | Seconds for each question to Meta, and the version of its Graph API. |
+
+Every 15 minutes is enough: Meta's quality and limits do not move faster.
+
 ## When a message does not arrive
 
 Run step 4: the script says what went wrong. For real notifications add `--log /var/log/nagios/whatsapp.log` to the command.
@@ -77,7 +129,7 @@ It sends text only, and a problem cannot be acknowledged from WhatsApp.
 
 ## Tests
 
-`python3 tests/test_script.py` runs the script against a stand-in for the API. `tests/e2e.py` installs it with this repository's configuration on a real system, breaks a service and a host, and reads what is sent.
+`python3 tests/test_script.py` and `python3 tests/test_check.py` run the two plugins against stand-ins for ArabyBot's API and Meta's. `tests/e2e.py` installs both with this repository's configuration on a real system, breaks a service, a host and the WhatsApp account, and reads what is sent.
 
 Also from ArabyBot: alerts on WhatsApp from [Checkmk](https://github.com/arabybot/checkmk-whatsapp), [Zabbix](https://github.com/arabybot/zabbix-whatsapp), and [Prometheus Alertmanager and Grafana](https://github.com/arabybot/arabybot-go#alerts-on-whatsapp).
 
@@ -87,6 +139,8 @@ Also from ArabyBot: alerts on WhatsApp from [Checkmk](https://github.com/arabybo
 
 `notify_whatsapp` ملف واحد يرسل تنبيهات Nagios وNaemon وIcinga إلى واتساب من رقم شركتك، عبر عربي بوت والواجهة الرسمية من ميتا. ضع مفتاح الإرسال في ملف لا يقرؤه إلا مستخدم المراقبة، واكتب رقم كل زميل في خانة `pager`، ثم انسخ ملف الإعداد الجاهز لنظامك. [الشرح كامل بالعربية](https://arabybot.com/integrations/nagios).
 
+و`check_whatsapp` يراقب رقم الواتساب نفسه عند ميتا: هل يستطيع الإرسال، وما جودته، وما حدّه اليومي، وهل أوقفت ميتا قالبًا تعتمد عليه. يقرأ فقط ولا يرسل شيئًا، ولا يحتاج حسابًا في عربي بوت.
+
 </div>
 
-MIT licence. Nagios, Naemon and Icinga are trademarks of their owners; this project is not affiliated with them.
+MIT licence. Nagios, Naemon, Icinga and WhatsApp are trademarks of their owners; this project is not affiliated with them.

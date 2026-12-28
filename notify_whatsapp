@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 API = "https://app.arabybot.com/api/v1"
 WAITS = (2, 5)  # seconds before the second and the third try
 DEADLINE = 18  # Nagios stops a notification command after 30 seconds, so no new try begins after this many

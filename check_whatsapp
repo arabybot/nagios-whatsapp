@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 ArabyBot (https://arabybot.com). MIT licence.
+"""Watches a WhatsApp Business number and its templates for Nagios, Naemon, Icinga and Checkmk, through Meta's own API.
+
+Guide: https://arabybot.com/integrations/nagios?lang=en
+"""
+
+import argparse
+import http.client
+import json
+import os
+import re
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "1.1.0"
+OK, WARNING, CRITICAL, UNKNOWN = 0, 1, 2, 3
+NAMES = ("OK", "WARNING", "CRITICAL", "UNKNOWN")
+WORST_FIRST = (CRITICAL, WARNING, UNKNOWN, OK)
+PHONE_FIELDS = "display_phone_number,verified_name,status,quality_rating,whatsapp_business_manager_messaging_limit,health_status"
+# Meta's words for a number that cannot send at all, and for one that sends with a limitation.
+STOPPED = ("DISCONNECTED", "RESTRICTED", "BANNED", "DELETED", "UNVERIFIED", "MIGRATED")
+PARTS = {"PHONE_NUMBER": "the number", "WABA": "the WhatsApp account", "BUSINESS": "the business portfolio", "APP": "the app"}
+
+
+class NotRead(Exception):
+    """Nothing can be said about the number."""
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args):
+        return None  # the token goes to Meta and nowhere else
+
+
+opener = urllib.request.build_opener(NoRedirects)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("WHATSAPP UNKNOWN - %s" % clean(message).encode("ascii", "backslashreplace").decode())
+        sys.exit(UNKNOWN)
+
+
+def clean(text):
+    """A plugin's output is one line, and everything after "|" would be read as numbers."""
+    return re.sub(r"\s+", " ", str(text)).replace("|", "/").strip()
+
+
+def read_token(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            token = file.read().strip()
+            mode = os.fstat(file.fileno()).st_mode
+    except (OSError, UnicodeDecodeError) as error:
+        raise NotRead("the token file %s cannot be read: %s" % (path, getattr(error, "strerror", None) or error))
+    if mode & stat.S_IROTH:
+        raise NotRead("every user of this server can read the token file %s. Run: chmod 640 %s" % (path, path))
+    if not re.match(r"^[!-~]{20,}$", token):
+        raise NotRead("the token file %s must hold one access token and nothing else" % path)
+
+    return token
+
+
+class Meta:
+    def __init__(self, options):
+        self.token = read_token(options.token_file)
+        self.base = "%s/%s" % (options.api.rstrip("/"), options.api_version)
+        self.timeout = options.timeout
+
+    def get(self, path, **query):
+        url = "%s/%s?%s" % (self.base, path, urllib.parse.urlencode(query))
+        headers = {"Authorization": "Bearer " + self.token, "User-Agent": "check_whatsapp/" + VERSION}
+        try:
+            with opener.open(urllib.request.Request(url, headers=headers), timeout=self.timeout) as answer:
+                found = json.loads(answer.read().decode())
+        except urllib.error.HTTPError as error:
+            raise NotRead(self.reason(error))
+        except (OSError, http.client.HTTPException) as error:
+            raise NotRead("no answer from Meta (%s)" % getattr(error, "reason", error))
+        except ValueError:
+            found = None
+        if not isinstance(found, dict):
+            raise NotRead("Meta's answer is not one this check understands")
+
+        return found
+
+    def reason(self, error):
+        try:
+            told = json.loads(error.read().decode())["error"]
+            code, message = told.get("code"), str(told["message"])
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            return "Meta answered HTTP %d" % error.code
+        message = message.replace(self.token, "***")  # "Malformed access token" repeats the whole token
+        hint = ". Make a new token for the file" if code == 190 else ""
+
+        return "Meta refused the question (%s): %s%s" % (code, message.rstrip("."), hint)
+
+
+def limit(text):
+    """TIER_2K is 2,000 customers a day. None when there is no limit or Meta uses a word that is new."""
+    found = re.match(r"^TIER_(\d+)(K?)$", text or "")
+
+    return int(found.group(1)) * (1000 if found.group(2) else 1) if found else None
+
+
+def number(meta, options):
+    """What is wrong with the number, what is said when nothing is, and the figures."""
+    phone = meta.get(options.phone_id, fields=PHONE_FIELDS)
+    trouble, more = [], []
+    status, quality = str(phone.get("status") or ""), str(phone.get("quality_rating") or "")
+
+    if status in STOPPED:
+        trouble.append((CRITICAL, "the number is %s" % status.lower()))
+    elif status and status != "CONNECTED":
+        trouble.append((WARNING, "the number is %s" % status.lower().replace("_", " ")))
+
+    # The answer for the whole can be BLOCKED because of calls alone, so each part is asked about sending messages.
+    for part in (phone.get("health_status") or {}).get("entities") or []:
+        state = part.get("can_send_message")
+        if state not in ("BLOCKED", "LIMITED"):
+            continue
+        whose = PARTS.get(part.get("entity_type"), "a part of the account")
+        why = [error.get("error_description") for error in part.get("errors") or []] + list(part.get("additional_info") or [])
+        why = clean("; ".join(str(text).rstrip(".") for text in why if text))
+        what = "%s cannot send" % whose if state == "BLOCKED" else "%s sends with a limit" % whose
+        trouble.append((CRITICAL if state == "BLOCKED" else WARNING, what + (": " + why if why else "")))
+        more += ["What Meta advises: " + clean(error["possible_solution"]) for error in part.get("errors") or [] if error.get("possible_solution")]
+
+    if quality == "RED":
+        trouble.append((CRITICAL, "quality is red"))
+    elif quality == "YELLOW" and not options.ignore_yellow:
+        trouble.append((WARNING, "quality is yellow"))
+
+    good, figures = [status.lower() or "answered"], []
+    if quality in ("GREEN", "YELLOW", "RED"):
+        good.append("quality " + quality.lower())
+        figures.append("quality=%d;;;1;3" % {"RED": 1, "YELLOW": 2, "GREEN": 3}[quality])
+    most = limit(phone.get("whatsapp_business_manager_messaging_limit"))
+    if most:
+        good.append("up to {:,} customers a day".format(most))
+        figures.append("daily_limit=%d" % most)
+        if options.minimum_limit and most < options.minimum_limit:
+            trouble.append((WARNING, "the limit is {:,} customers a day, below {:,}".format(most, options.minimum_limit)))
+    name = clean("%s (%s)" % (phone.get("display_phone_number") or options.phone_id, phone.get("verified_name") or "no name"))
+
+    return name, trouble, good, figures, more
+
+
+def all_templates(meta, options):
+    found, after = [], None
+    for _ in range(100):
+        query = {"fields": "name,language,category,status,quality_score", "limit": 100}
+        if after:
+            query["after"] = after
+        page = meta.get(options.account_id + "/message_templates", **query)
+        found += [item for item in page.get("data") or [] if isinstance(item, dict)]
+        after = ((page.get("paging") or {}).get("cursors") or {}).get("after")
+        if not after or not (page.get("paging") or {}).get("next"):
+            break
+
+    return found
+
+
+def wanted(text):
+    """order_ready, order_ready/ar, order_ready=UTILITY or order_ready/ar=UTILITY"""
+    found = re.match(r"^([a-z0-9_]+)(?:/([A-Za-z_]+))?(?:=(UTILITY|MARKETING|AUTHENTICATION))?$", text)
+    if not found:
+        raise argparse.ArgumentTypeError("%r is not NAME, NAME/LANGUAGE or NAME/LANGUAGE=CATEGORY, such as order_ready/ar=UTILITY" % text)
+
+    return found.groups()
+
+
+def templates(meta, options):
+    found, trouble = all_templates(meta, options), []
+    count = lambda *states: sum(1 for item in found if item.get("status") in states)
+    for name, language, category in options.template:
+        ours = [item for item in found if item.get("name") == name and (not language or item.get("language") == language)]
+        if not ours:
+            trouble.append((CRITICAL, "template %s does not exist" % (name + ("/" + language if language else ""))))
+        for item in ours:
+            called, state = "template %s/%s" % (name, item.get("language")), str(item.get("status"))
+            if state in ("PENDING", "IN_APPEAL"):
+                trouble.append((WARNING, "%s waits for Meta's review" % called))
+            elif state != "APPROVED":
+                trouble.append((CRITICAL, "%s is %s" % (called, state.lower().replace("_", " "))))
+            if category and item.get("category") != category:
+                trouble.append((WARNING, "%s became %s, not %s" % (called, str(item.get("category")).lower(), category.lower())))
+            if state == "APPROVED" and (item.get("quality_score") or {}).get("score") == "RED":
+                trouble.append((WARNING, "%s has a red quality" % called))
+    if not options.template:
+        stopped = sorted("%s/%s" % (item.get("name"), item.get("language")) for item in found if item.get("status") in ("PAUSED", "DISABLED"))
+        if stopped:
+            more = " and %d more" % (len(stopped) - 5) if len(stopped) > 5 else ""
+            trouble.append((WARNING, "Meta stopped %d %s: %s%s" % (len(stopped), "template" if len(stopped) == 1 else "templates", ", ".join(stopped[:5]), more)))
+    figures = ["templates_approved=%d" % count("APPROVED"), "templates_stopped=%d" % count("PAUSED", "DISABLED"), "templates_rejected=%d" % count("REJECTED")]
+
+    return trouble, ["%d approved templates" % count("APPROVED")], figures
+
+
+def https_only(text):
+    if not re.match(r"^(https://|http://(127\.0\.0\.1|localhost)(:\d+)?(/|$))", text):
+        raise argparse.ArgumentTypeError("the address must begin with https://, because the token goes there")
+
+    return text
+
+
+def digits(text):
+    if not re.match(r"^\d{5,20}$", text):
+        raise argparse.ArgumentTypeError("%r is not an ID. It is the long number WhatsApp Manager shows, not the phone itself" % text)
+
+    return text
+
+
+def read_options(arguments):
+    parser = Parser(description="Watches a WhatsApp Business number and its templates through Meta's Graph API.")
+    add = parser.add_argument
+    add("--phone-id", required=True, type=digits, metavar="ID", help="the phone number ID, from the app's WhatsApp > API setup page")
+    add("--token-file", required=True, metavar="FILE", help="the file that holds an access token with whatsapp_business_management")
+    add("--account-id", type=digits, metavar="ID", help="the WhatsApp Business account ID. With it the templates are watched too")
+    add("--template", action="append", default=[], type=wanted, metavar="NAME[/LANGUAGE][=CATEGORY]",
+        help="a template you cannot do without, such as order_ready/ar=UTILITY. Several times for several templates")
+    add("--ignore-yellow", action="store_true", help="a yellow quality is not a warning")
+    add("--minimum-limit", type=int, metavar="CUSTOMERS", help="warn when the number may write to fewer new customers a day")
+    add("--timeout", type=float, default=10, metavar="SECONDS", help="for each question to Meta (default: 10)")
+    add("--api-version", default="v27.0", metavar="VERSION", help="of Meta's Graph API (default: v27.0)")
+    add("--api", default="https://graph.facebook.com", type=https_only, metavar="URL", help="another address for the Graph API")
+    add("--version", action="version", version="check_whatsapp " + VERSION)
+    options = parser.parse_args(arguments)
+    if options.template and not options.account_id:
+        parser.error("--template needs --account-id")
+
+    return options
+
+
+def check(options):
+    started, meta = time.time(), Meta(options)
+    name, trouble, good, figures, more = number(meta, options)
+    if options.account_id:
+        try:
+            bad, fine, counted = templates(meta, options)
+            trouble, good, figures = trouble + bad, good + fine, figures + counted
+        except NotRead as error:
+            trouble.append((UNKNOWN, "templates: %s" % error))
+    figures.append("time=%.3fs" % (time.time() - started))
+    state = next(level for level in WORST_FIRST if level == OK or any(level == found for found, _ in trouble))
+    trouble.sort(key=lambda item: WORST_FIRST.index(item[0]))
+    said = ", ".join(text for _, text in trouble) or ", ".join(good)
+    lines = ["WHATSAPP %s - %s: %s | %s" % (NAMES[state], name, clean(said), " ".join(figures))]
+
+    return state, "\n".join(lines + list(dict.fromkeys(more)))
+
+
+def main():
+    options = read_options(sys.argv[1:])
+    try:
+        state, text = check(options)
+    except NotRead as error:
+        state, text = UNKNOWN, "WHATSAPP UNKNOWN - %s" % clean(error)
+    except Exception as error:  # a check that falls over must say UNKNOWN; Python's own exit code 1 would read as WARNING
+        state, text = UNKNOWN, "WHATSAPP UNKNOWN - the check itself failed (%s)" % type(error).__name__
+    sys.stdout.buffer.write((text + "\n").encode("utf-8", "replace"))  # whatever the locale of the monitoring system is
+    sys.exit(state)
+
+
+if __name__ == "__main__":
+    main()
